@@ -2075,7 +2075,8 @@ def api_producao():
             db_session.commit()
 
             return jsonify({
-                "mensagem": "Produção cadastrada com sucesso!"
+                "mensagem": "Produção cadastrada com sucesso!",
+                "id_producao": producao.id_producao,
             }), 201
 
         except (TypeError, ValueError):
@@ -2197,6 +2198,17 @@ def api_producao():
             if registro.fk_id_funcinario else None
         )
 
+        pasta_imgs = os.path.join(
+            UPLOAD_FOLDER,
+            "producao",
+            str(registro.id_producao),
+        )
+
+        imagens_salvas = (
+            sorted(os.listdir(pasta_imgs), reverse=True)
+            if os.path.isdir(pasta_imgs) else []
+        )
+
         lista.append({
             "id_producao": registro.id_producao,
             "fk_id_funcinario": registro.fk_id_funcinario,
@@ -2245,6 +2257,7 @@ def api_producao():
 
             "material_perda": registro.material_perda,
             "quantidade_produto": registro.quantidade_produto,
+            "imagens": imagens_salvas,
         })
 
     return jsonify({
@@ -2253,6 +2266,7 @@ def api_producao():
         "total_pages": total_paginas,
         "total_items": total,
     }), 200
+
 
 
 
