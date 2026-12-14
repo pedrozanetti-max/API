@@ -315,8 +315,36 @@ def login():
         )
 
 
+
+
+@app.route("/usuarios/existe-admin", methods=["GET"])
+def verificar_existe_admin():
+    existe = (
+        db_session.execute(
+            select(Funcionario).where(Funcionario.perfil == "admin")
+        ).first()
+        is not None
+    )
+    return jsonify({"existe_admin": existe}), 200
+
+
 @app.route("/usuarios", methods=["POST"])
+@jwt_required(optional=True)
 def cadastro():
+
+    existe_admin = (
+        db_session.execute(
+            select(Funcionario).where(Funcionario.perfil == "admin")
+        ).first()
+        is not None
+    )
+
+    # Se já existe um admin, bloqueia qualquer cadastro que não seja feito por um admin logado
+    if existe_admin and not usuario_e_admin():
+        return resposta_erro(
+            "Acesso negado: somente administradores podem cadastrar novos usuários.",
+            403,
+        )
 
     dados = request.get_json(silent=True)
 
@@ -347,6 +375,13 @@ def cadastro():
             "com 11 números."
         )
 
+    # Define o papel: 1º usuário é obrigatoriamente 'admin'; nos demais, o admin escolhe
+    if not existe_admin:
+        perfil_final = "admin"
+    else:
+        perfil_solicitado = (dados.get("perfil") or "funcionario").strip().lower()
+        perfil_final = perfil_solicitado if perfil_solicitado in ("admin", "funcionario") else "funcionario"
+
     try:
         existente = db_session.execute(
             select(Funcionario).where(
@@ -361,12 +396,11 @@ def cadastro():
                 409,
             )
 
-        # Cadastro público sempre cria funcionário.
         novo_usuario = Funcionario(
             nome=nome,
             email=email,
             cpf=cpf,
-            perfil="funcionario",
+            perfil=perfil_final,
         )
 
         novo_usuario.set_senha_hash(senha)
@@ -391,6 +425,43 @@ def cadastro():
             "Erro interno ao registrar usuário.",
             500,
         )
+
+
+@app.route("/usuarios/<int:id_usuario>/perfil", methods=["PUT"])
+@jwt_required()
+@admin_required
+def alterar_perfil_usuario(id_usuario):
+
+    dados = request.get_json(silent=True)
+
+    if not isinstance(dados, dict):
+        return resposta_erro("Envie os dados em JSON.")
+
+    novo_perfil = (dados.get("perfil") or "").strip().lower()
+
+    if novo_perfil not in ("admin", "funcionario"):
+        return resposta_erro("Papel inválido. Use 'admin' ou 'funcionario'.")
+
+    if int(get_jwt_identity()) == id_usuario and novo_perfil != "admin":
+        return resposta_erro("Você não pode remover seu próprio papel de administrador.", 400)
+
+    try:
+        usuario = db_session.get(Funcionario, id_usuario)
+
+        if not usuario:
+            return resposta_erro("Usuário não encontrado.", 404)
+
+        usuario.perfil = novo_perfil
+        db_session.commit()
+
+        return jsonify({
+            "mensagem": f"Papel de {usuario.nome} atualizado para {novo_perfil}."
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao alterar papel do usuário.")
+        return resposta_erro("Erro interno ao alterar papel.", 500)
 
 
 @app.route("/usuarios", methods=["GET"])
