@@ -1022,6 +1022,73 @@ def api_minhas_equipes():
         )
 
 
+def _salvar_imagens_producao(id_producao, arquivos):
+    validos = []
+    for arquivo in arquivos:
+        if not arquivo or not arquivo.filename:
+            continue
+        nome_original = os.path.basename(arquivo.filename.replace("\\", "/"))
+        nome_seguro = secure_filename(nome_original)
+        extensao = os.path.splitext(nome_seguro)[1].lower()
+        if extensao not in EXTENSOES_IMAGENS:
+            raise ValueError("Use somente imagens PNG, JPG, JPEG ou WEBP.")
+        validos.append((arquivo, nome_seguro))
+
+    if not validos:
+        return
+
+    pasta = os.path.join(UPLOAD_FOLDER, "producao", str(id_producao))
+    os.makedirs(pasta, exist_ok=True)
+
+    for arquivo, nome_seguro in validos:
+        nome_final = (
+            f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_"
+            f"{secrets.token_hex(3)}_{nome_seguro}"
+        )
+        arquivo.save(os.path.join(pasta, nome_final))
+
+
+@app.route("/producao/<int:id_producao>/imagens", methods=["POST"])
+@jwt_required()
+def enviar_imagens_producao_api(id_producao):
+    if usuario_e_admin():
+        return resposta_erro("Administradores não podem enviar imagens.", 403)
+
+    producao = db_session.get(Producao, id_producao)
+    if not producao:
+        return resposta_erro("Produção não encontrada.", 404)
+
+    arquivos = request.files.getlist("imagens")
+    if not any(a and a.filename for a in arquivos):
+        return resposta_erro("Selecione pelo menos uma imagem.")
+
+    try:
+        _salvar_imagens_producao(id_producao, arquivos)
+        return jsonify({"mensagem": "Imagens da produção salvas com sucesso!"}), 201
+    except ValueError as err:
+        return resposta_erro(str(err))
+    except Exception:
+        app.logger.exception("Erro ao salvar imagens da produção.")
+        return resposta_erro("Erro interno ao salvar imagens.", 500)
+
+
+@app.route("/producao/<int:id_producao>/imagens/<path:nome_arquivo>", methods=["GET"])
+@jwt_required()
+def obter_imagem_producao_api(id_producao, nome_arquivo):
+    pasta = os.path.join(UPLOAD_FOLDER, "producao", str(id_producao))
+    nome_seguro = os.path.basename(nome_arquivo)
+    caminho = os.path.join(pasta, nome_seguro)
+
+    if not os.path.isfile(caminho):
+        return resposta_erro("Imagem não encontrada.", 404)
+
+    return send_from_directory(
+        pasta,
+        nome_seguro,
+        as_attachment=(request.args.get("download") == "1"),
+    )
+
+
 # =========================================================
 # JOBS E IMAGENS
 # =========================================================
@@ -1266,7 +1333,6 @@ def enviar_imagens_job(id_job):
             500,
         )
 
-
 @app.route(
     "/jobs/<int:id_job>/imagens/<int:id_imagem>",
     methods=["GET"],
@@ -1289,37 +1355,41 @@ def obter_imagem_job(id_job, id_imagem):
 
     if not usuario_e_admin():
 
-        id_produto = request.args.get(
-            "id_produto",
-            type=int,
-        )
+        job = db_session.get(Job, id_job)
 
-        ids_equipes = equipes_do_usuario(
-            int(get_jwt_identity())
-        )
+        if not job or job.status != "Aguardando Produção":
 
-        produto = (
-            db_session.query(Produto)
-            .join(
-                ProdutoEquipe,
-                ProdutoEquipe.fk_id_produto
-                == Produto.id_produto,
+            id_produto = request.args.get(
+                "id_produto",
+                type=int,
             )
-            .filter(
-                Produto.id_produto == id_produto,
-                Produto.fk_id_job == id_job,
-                ProdutoEquipe.fk_id_equipe.in_(
-                    ids_equipes or [-1]
-                ),
-            )
-            .first()
-        )
 
-        if not produto:
-            return resposta_erro(
-                "Você não tem acesso a esta imagem.",
-                403,
+            ids_equipes = equipes_do_usuario(
+                int(get_jwt_identity())
             )
+
+            produto = (
+                db_session.query(Produto)
+                .join(
+                    ProdutoEquipe,
+                    ProdutoEquipe.fk_id_produto
+                    == Produto.id_produto,
+                )
+                .filter(
+                    Produto.id_produto == id_produto,
+                    Produto.fk_id_job == id_job,
+                    ProdutoEquipe.fk_id_equipe.in_(
+                        ids_equipes or [-1]
+                    ),
+                )
+                .first()
+            )
+
+            if not produto:
+                return resposta_erro(
+                    "Você não tem acesso a esta imagem.",
+                    403,
+                )
 
     pasta = os.path.join(
         UPLOAD_FOLDER,
@@ -1335,6 +1405,7 @@ def obter_imagem_job(id_job, id_imagem):
         ),
         download_name=imagem.nome_original,
     )
+
 
 
 @app.route(
@@ -1887,8 +1958,16 @@ def api_producao():
 
         produto_id = dados.get("id_produto")
 
+        data_inicio_env = (
+            dados.get("data_producao") or ""
+        ).strip()
+
         hora_inicio_env = (
             dados.get("hora_inicio_rodagem") or ""
+        ).strip()
+
+        data_fim_env = (
+            dados.get("data_fim_rodagem") or ""
         ).strip()
 
         hora_fim_env = (
@@ -1905,7 +1984,9 @@ def api_producao():
 
         if not all((
             produto_id,
+            data_inicio_env,
             hora_inicio_env,
+            data_fim_env,
             hora_fim_env,
             material_perda,
             quantidade,
@@ -1956,29 +2037,30 @@ def api_producao():
                     409,
                 )
 
-            hoje = datetime.now().strftime(
-                "%Y-%m-%d"
+            data_producao_dt = datetime.strptime(
+                data_inicio_env,
+                "%Y-%m-%d",
             )
 
             hora_inicio = datetime.strptime(
-                f"{hoje} {hora_inicio_env}",
+                f"{data_inicio_env} {hora_inicio_env}",
                 "%Y-%m-%d %H:%M",
             )
 
             hora_fim = datetime.strptime(
-                f"{hoje} {hora_fim_env}",
+                f"{data_fim_env} {hora_fim_env}",
                 "%Y-%m-%d %H:%M",
             )
 
             if hora_fim < hora_inicio:
                 return resposta_erro(
-                    "O horário final não pode ser anterior ao inicial."
+                    "A data/hora final não pode ser anterior à inicial."
                 )
 
             producao = Producao(
                 fk_id_funcinario=id_funcionario,
                 fk_id_equipe=vinculo.fk_id_equipe,
-                data_producao=datetime.now(),
+                data_producao=data_producao_dt,
                 hora_inicio_rodagem=hora_inicio,
                 hora_fim_rodagem=hora_fim,
                 material_perda=material_perda,
@@ -1990,8 +2072,6 @@ def api_producao():
 
             produto.fk_id_producao = producao.id_producao
 
-
-
             db_session.commit()
 
             return jsonify({
@@ -2002,7 +2082,7 @@ def api_producao():
             db_session.rollback()
 
             return resposta_erro(
-                "Produto ou horário inválido."
+                "Produto, data ou horário inválido."
             )
 
         except Exception:
@@ -2148,6 +2228,11 @@ def api_producao():
                 if registro.data_producao else None
             ),
 
+            "data_fim_rodagem": (
+                registro.hora_fim_rodagem.strftime("%Y-%m-%d")
+                if registro.hora_fim_rodagem else None
+            ),
+
             "hora_inicio_rodagem": (
                 registro.hora_inicio_rodagem.strftime("%H:%M")
                 if registro.hora_inicio_rodagem else None
@@ -2168,6 +2253,7 @@ def api_producao():
         "total_pages": total_paginas,
         "total_items": total,
     }), 200
+
 
 
 # =========================================================
